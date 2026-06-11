@@ -1,0 +1,273 @@
+---
+title: "YouTube Music History Analysis"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r libraries}
+library(jsonlite)
+library(dplyr)
+library(ggplot2)
+library(stringr)
+library(forcats)
+library(httr2)
+library(purrr)
+library(knitr)
+library(kableExtra)
+```
+
+## Load & Clean Data
+
+```{r load-data}
+raw <- fromJSON("watch-history.json", simplifyDataFrame = FALSE)
+
+music <- raw |>
+  keep(~ .x$header == "YouTube Music") |>
+  map_df(function(entry) {
+    artist <- if (length(entry$subtitles) > 0) entry$subtitles[[1]]$name else NA_character_
+    tibble(
+      title  = str_remove(entry$title, "^Watched "),
+      artist = artist,
+      time   = as.POSIXct(entry$time, format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC"),
+      url    = entry$titleUrl
+    )
+  }) |>
+  mutate(
+    # Strip " - Topic" suffix YouTube appends to auto-generated channels
+    artist_clean = str_remove(artist, "\\s*-\\s*Topic$")
+  )
+
+cat(sprintf("Total YouTube Music plays: %s\n", nrow(music)))
+cat(sprintf("Date range: %s to %s\n",
+    format(min(music$time, na.rm = TRUE), "%Y-%m-%d"),
+    format(max(music$time, na.rm = TRUE), "%Y-%m-%d")))
+```
+
+---
+
+## Top Artists of All Time
+
+```{r top-artists, fig.width=9, fig.height=6}
+top_artists <- music |>
+  filter(!is.na(artist_clean)) |>
+  count(artist_clean, sort = TRUE) |>
+  slice_head(n = 25) |>
+  mutate(artist_clean = fct_reorder(artist_clean, n))
+
+ggplot(top_artists, aes(x = n, y = artist_clean, fill = n)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = n), hjust = -0.2, size = 3.2) +
+  scale_fill_gradient(low = "#a8d5e2", high = "#1a6b8a") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title = "Top 25 Artists by Play Count",
+    x = "Number of Plays",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+```{r top-artists-table}
+top_artists |>
+  arrange(desc(n)) |>
+  mutate(Rank = row_number()) |>
+  select(Rank, Artist = artist_clean, Plays = n) |>
+  kable() |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+---
+
+## Ludovico Einaudi Deep Dive
+
+```{r einaudi-filter}
+einaudi <- music |>
+  filter(str_detect(artist_clean, "Ludovico Einaudi|Einaudi")) |>
+  mutate(title_clean = str_remove(title, "^Einaudi:\\s*"))
+
+cat(sprintf("Total Einaudi plays: %d\n", nrow(einaudi)))
+cat(sprintf("Unique tracks: %d\n", n_distinct(einaudi$title)))
+```
+
+### Top Einaudi Tracks
+
+```{r top-einaudi-tracks, fig.width=9, fig.height=7}
+top_tracks <- einaudi |>
+  count(title_clean, sort = TRUE) |>
+  slice_head(n = 25) |>
+  mutate(title_clean = fct_reorder(title_clean, n))
+
+ggplot(top_tracks, aes(x = n, y = title_clean, fill = n)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = n), hjust = -0.2, size = 3.2) +
+  scale_fill_gradient(low = "#d4b8e0", high = "#6a1b9a") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title = "Top 25 Ludovico Einaudi Tracks",
+    x = "Number of Plays",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+### Album Lookup via MusicBrainz
+
+We query the [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API) to map each unique track to its album. Results are cached locally so re-knitting is fast.
+
+```{r musicbrainz-lookup, cache=TRUE}
+# Secondary release-group types to exclude (compilations, live albums, etc.)
+EXCLUDE_SECONDARY <- c("Compilation", "Live", "Remix", "Mixtape/Street", "Demo", "DJ-mix")
+
+# Seven Days Walking: Day N tracks are on their own per-day albums in that series.
+# Extract the day number from titles like "Low Mist (Day 3)" and map to album name.
+sdw_album <- function(track_title) {
+  m <- regmatches(track_title, regexpr("Day\\s*(\\d+)", track_title, ignore.case = TRUE))
+  if (length(m) == 0) return(NULL)
+  day_num <- sub("Day\\s*", "", m, ignore.case = TRUE)
+  sprintf("Seven Days Walking: Day %s", day_num)
+}
+
+# Look up a single track title against MusicBrainz recordings by Einaudi.
+# Strips the "Einaudi: " prefix YouTube Music adds, prefers studio albums.
+lookup_album_mb <- function(track_title) {
+  # Strip "Einaudi: " prefix and any leading/trailing whitespace
+  clean_title <- str_remove(track_title, "^Einaudi:\\s*")
+
+  # Fast path: Seven Days Walking series
+  sdw <- sdw_album(clean_title)
+  if (!is.null(sdw)) return(sdw)
+
+  Sys.sleep(0.5)  # respect MusicBrainz rate limit (1 req/sec)
+
+  resp <- tryCatch(
+    request("https://musicbrainz.org/ws/2/recording") |>
+      req_url_query(
+        query = sprintf('recording:"%s" AND artist:"Ludovico Einaudi"', clean_title),
+        fmt   = "json",
+        limit = 10
+      ) |>
+      req_headers(`User-Agent` = "MusicHistoryAnalysis/1.0 (rmarkdown)") |>
+      req_perform(),
+    error = function(e) NULL
+  )
+
+  if (is.null(resp)) return(NA_character_)
+
+  body <- resp_body_json(resp)
+  recordings <- body$recordings
+  if (length(recordings) == 0) return(NA_character_)
+
+  releases <- recordings |>
+    map(~ .x$releases) |>
+    compact() |>
+    flatten()
+
+  if (length(releases) == 0) return(NA_character_)
+
+  # Score each release: prefer primary-type Album, penalise excluded secondary types
+  score_release <- function(rel) {
+    rg        <- rel$`release-group`
+    primary   <- rg$`primary-type` %||% ""
+    secondary <- map_chr(rg$`secondary-types` %||% list(), ~ .x)
+    if (primary != "Album") return(0L)
+    if (any(secondary %in% EXCLUDE_SECONDARY)) return(1L)
+    2L  # studio album, no bad secondary type
+  }
+
+  scores <- map_int(releases, score_release)
+  best   <- max(scores)
+  if (best == 0L) return(NA_character_)
+
+  top_releases <- releases[scores == best]
+  titles <- map_chr(top_releases, ~ .x$title %||% NA_character_)
+  titles <- titles[!is.na(titles)]
+  if (length(titles) == 0) return(NA_character_)
+
+  names(sort(table(titles), decreasing = TRUE))[1]
+}
+
+unique_tracks <- einaudi |>
+  count(title, sort = TRUE) |>
+  pull(title)
+
+cache_file <- "einaudi_album_cache.rds"
+
+# Load existing cache but drop entries that were NA (will be re-fetched with new logic)
+if (file.exists(cache_file)) {
+  album_cache <- readRDS(cache_file)
+  album_cache <- album_cache[!is.na(album_cache)]  # retry previous failures
+} else {
+  album_cache <- list()
+}
+
+missing <- setdiff(unique_tracks, names(album_cache))
+cat(sprintf("Looking up %d tracks (skipping %d cached)...\n",
+            length(missing), length(album_cache)))
+
+for (trk in missing) {
+  album_cache[[trk]] <- lookup_album_mb(trk)
+}
+
+saveRDS(album_cache, cache_file)
+```
+
+```{r einaudi-albums, fig.width=9, fig.height=6}
+einaudi_albums <- einaudi |>
+  mutate(album = map_chr(title, ~ album_cache[[.x]] %||% NA_character_)) |>
+  filter(!is.na(album))
+
+top_albums <- einaudi_albums |>
+  count(album, sort = TRUE) |>
+  slice_head(n = 15) |>
+  mutate(album = fct_reorder(album, n))
+
+ggplot(top_albums, aes(x = n, y = album, fill = n)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = n), hjust = -0.2, size = 3.2) +
+  scale_fill_gradient(low = "#ffd0b5", high = "#c0392b") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(
+    title = "Top Ludovico Einaudi Albums by Play Count",
+    subtitle = "Albums identified via MusicBrainz",
+    x = "Number of Plays",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+```{r einaudi-albums-table}
+top_albums |>
+  arrange(desc(n)) |>
+  mutate(Rank = row_number()) |>
+  select(Rank, Album = album, Plays = n) |>
+  kable() |>
+  kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+### Einaudi Listening Over Time
+
+```{r einaudi-over-time, fig.width=10, fig.height=4}
+einaudi |>
+  mutate(month = as.Date(format(time, "%Y-%m-01"))) |>
+  count(month) |>
+  ggplot(aes(x = month, y = n)) +
+  geom_line(color = "#6a1b9a", linewidth = 0.9) +
+  geom_area(fill = "#6a1b9a", alpha = 0.15) +
+  labs(
+    title = "Einaudi Plays per Month",
+    x = NULL, y = "Plays"
+  ) +
+  theme_minimal(base_size = 12)
+```
